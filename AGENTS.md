@@ -134,10 +134,11 @@ writes — never a query string (proxy access logs would capture it).
   skipped mid-list all leave the room + get DELETE'd from ingest.
   Eviction pops `_pushed`/`_registered` atomically under `_reg_lock`
   AFTER the DELETE frame sends — an evicted source must never again be
-  eligible for `_connect()`'s re-register recovery (which re-registers
-  ONLY the {current, next} keep-set and evicts any other `_pushed`
-  entry). A failed ingest file-DELETE goes to `_pending_file_dels` and
-  retries on the next eviction.
+  eligible for `_connect()`'s re-register recovery. Recovery restores
+  {current, next} and leaves pending uploads available for registration.
+  Stop cleanup also removes uploaded files that never registered.
+  A failed ingest file-DELETE goes to `_pending_file_dels` and retries
+  on the next eviction.
   `query_next` fires when the current entry finishes (its `Item` is the
   finished index): it lazy-fetches the queue if start missed us, then
   pushes `queue[cursor+1]` — the true next entry.
