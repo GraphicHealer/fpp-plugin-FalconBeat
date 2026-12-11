@@ -1039,10 +1039,10 @@ class FalconBeatDaemon:
                 session = self.session
             if not session._connected.is_set():
                 session.connect()  # retry if the last attempt failed
-            # Server-side restarts forget room->source bindings; re-register
-            # the live window only (current + next). Anything else in
-            # _pushed is stale — re-registering it re-adds evicted tracks to
-            # the room, so evict it instead.
+            # Server-side restarts forget room->source bindings. Restore
+            # current + next here, but leave eviction to playback and stop
+            # handling. A source can already be uploaded while the playlist
+            # cursor still points at the outgoing track.
             keep = set()
             if self._current_source:
                 keep.add(self._current_source)
@@ -1051,21 +1051,15 @@ class FalconBeatDaemon:
                 nxt_url = self._pushed.get(self._queue[nxt_i])
                 if nxt_url:
                     keep.add(nxt_url)
-            stale = []
             with self._reg_lock:
                 for name, url in list(self._pushed.items()):
-                    if url not in keep:
-                        stale.append(url)
-                        continue
-                    if url in self._registered:
+                    if url not in keep or url in self._registered:
                         continue
                     try:
                         session.register_source(name, url)
                         self._registered.add(url)
                     except Exception as e:
                         LOG.warning("re-register %s failed: %s", name, e)
-            if stale:
-                self._delete_room_sources(stale, reason="stale after reconnect")
             return session
 
     def _disconnect_later(self):
@@ -1429,7 +1423,7 @@ class FalconBeatDaemon:
                                 {"playing": False, "updatedAtMs": epoch_ms()}
                             )
                         self._delete_room_sources(
-                            list(self._registered), reason="show stopped")
+                            list(self._pushed.values()), reason="show stopped")
                         self._disconnect_later()
             except Exception as e:
                 LOG.warning("reconcile error: %s", e)
@@ -1952,7 +1946,7 @@ class FalconBeatDaemon:
             # Empty the queue — devices get SET_AUDIO_SOURCES=[] and have
             # nothing left to resume. Closest thing the protocol has to a
             # kick; with an empty queue the room is inert until next show.
-            self._delete_room_sources(list(self._registered),
+            self._delete_room_sources(list(self._pushed.values()),
                                       reason="show stopped")
             self._disconnect_later()
         else:
