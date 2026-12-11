@@ -921,9 +921,7 @@ def fpp_playlist_files(name):
 
 
 def playlist_entries(playlist):
-    """Ordered (type, media_name) per playlist entry. Non-audio entries
-    keep their type slot — the prescheduler must see pause/sequence-only
-    entries between songs, not just the media names."""
+    """Ordered (type, media_name) pairs from the saved playlist."""
     out = []
     for section in ("leadIn", "mainPlaylist", "leadOut"):
         for entry in playlist.get(section) or []:
@@ -952,6 +950,41 @@ def fpp_playlist_entries(name):
     return playlist_entries(pl) if pl else []
 
 
+def fpp_next_live_media(current_song):
+    """Return the immediate successor in FPP's running playlist."""
+    url = FPP_STATUS_URL.rsplit("/", 1)[0] + "/playlist/config"
+    try:
+        with urllib.request.urlopen(url, timeout=0.5) as response:
+            playlist = json.load(response)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(playlist, dict) or playlist.get("globalPauseBetweenSequencesMS"):
+        return None
+    current = playlist.get("currentEntry")
+    if not isinstance(current, dict) or entry_media_name(current) != current_song:
+        return None
+
+    sections = [playlist.get(key, []) for key in ("leadIn", "mainPlaylist", "leadOut")]
+    if not all(isinstance(section, list) for section in sections):
+        return None
+    positions = [(section, i) for section in sections for i, entry in enumerate(section)
+                 if entry_media_name(entry) == current_song]
+    # Repeated filenames make the current position ambiguous. Section ends
+    # can also branch or repeat, so let the media callback handle both cases.
+    if len(positions) != 1:
+        return None
+    section, index = positions[0]
+    if index + 1 == len(section):
+        return None
+    next_entry = section[index + 1]
+    if (not isinstance(next_entry, dict)
+            or next_entry.get("type") not in ("both", "media", "video")
+            or not next_entry.get("enabled", True)
+            or (next_entry.get("playOnce") and next_entry.get("playCount"))):
+        return None
+    return entry_media_name(next_entry)
+
+
 # --------------------------------------------------------------------------
 # Daemon
 # --------------------------------------------------------------------------
@@ -971,8 +1004,6 @@ class FalconBeatDaemon:
         self._played_urls = set()  # sources that finished — pruned on next PLAY
         self._queue = []           # ordered playlist media names (dupes kept)
         self._queue_idx = -1       # queue position of the current track
-        self._entries = []         # full (type, media_name) playlist sequence
-        self._entry_of_media = []  # media-queue idx -> index into _entries
         self._wrap_next = False    # playlist repeats — last entry's "next" is 0
         self._queue_fetch_fail = {}  # name -> monotonic ts of last failed fetch
         self._playlist_active = False
@@ -1251,8 +1282,10 @@ class FalconBeatDaemon:
         return dur - elapsed
 
     def _maybe_preschedule(self, st):
-        if self._presched is not None:
+        song = st.get("current_song")
+        if self._presched is not None or not song or song != self._current_media:
             return
+        sampled_at = time.time()
         rem = self._entry_remaining_seconds(st)
         if rem is None:
             try:
@@ -1261,28 +1294,11 @@ class FalconBeatDaemon:
                 return
         if not (0 < rem <= self.PRE_SCHEDULE_AHEAD_S):
             return
-        nxt_i = self._queue_next_idx()
-        if nxt_i < 0:
-            return
-        if self._entries:
-            # Only arm when the immediately following playlist ENTRY is
-            # that media item. A pause, sequence-only, or event entry in
-            # between is a real gap — an armed PLAY would fire into it
-            # long before fppd reached the track. The media callbacks
-            # for those entries park listeners instead; their event
-            # path sends PLAY when the track actually starts.
-            fi = (self._entry_of_media[self._queue_idx]
-                  if 0 <= self._queue_idx < len(self._entry_of_media)
-                  else -1)
-            fj = self._entry_of_media[nxt_i]
-            adjacent = (fj == fi + 1)
-            wrapped = (self._wrap_next and fi >= 0
-                       and fi == len(self._entries) - 1 and fj == 0)
-            if not (adjacent or wrapped):
-                return
-        name = self._queue[nxt_i]
-        if name not in self._pushed:
-            return  # lookahead hasn't delivered it — the event path copes
+        # The saved playlist is useful for preloading. FPP can reorder it
+        # at runtime, so only schedule an entry confirmed by the live order.
+        name = fpp_next_live_media(song)
+        if not name or name not in self._pushed or song != self._current_media:
+            return  # The media callback handles uncertain or unbuffered starts.
         off = float(self.cfg.get("syncOffsetMs") or 0) / 1000.0
         try:
             url = self.ensure_source(name)
@@ -1298,7 +1314,7 @@ class FalconBeatDaemon:
             # shift both sides of (T1 - pos_at) and cancel itself out.
             # Positive = more delay on the BeatSync side (pos-0 lands
             # off seconds after the predicted audio start).
-            t1_local = (time.time() + rem + self._extra_gap
+            t1_local = (sampled_at + rem + self._extra_gap
                         + self.SCHEDULE_GAP_S)
             pos_at = self.SCHEDULE_GAP_S - off
             if pos_at < 0.0:
@@ -1307,6 +1323,8 @@ class FalconBeatDaemon:
                 # position (which would silently cap the added delay).
                 t1_local -= pos_at
                 pos_at = 0.0
+            if song != self._current_media or t1_local <= time.time():
+                return
             session.send_play(
                 url, pos_at,
                 session.server_now_ms()
@@ -2058,13 +2076,8 @@ class FalconBeatDaemon:
                 LOG.warning("start push %s failed: %s", self._queue[i], e)
 
     def _set_queue(self, entries):
-        """Store the full playlist entry sequence and derive the media-only
-        queue + media→entry index map. Pause and sequence-only entries are
-        kept in _entries so the prescheduler can refuse to arm a track
-        across a gap it would fire into early."""
-        self._entries = entries
-        self._entry_of_media = [i for i, (_t, n) in enumerate(entries) if n]
-        self._queue = [entries[i][1] for i in self._entry_of_media]
+        """Keep the saved playlist's media order for lookahead uploads."""
+        self._queue = [name for _type, name in entries if name]
 
     def _queue_next_idx(self):
         """Queue position of the entry after the cursor. On a repeating
