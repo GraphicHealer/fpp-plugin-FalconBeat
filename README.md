@@ -10,8 +10,8 @@ the [FalconBeat](https://github.com/GraphicHealer/FalconBeat) stack.
 - fppd calls `callbacks.py` on media/playlist events; it forwards them to a
   background daemon (`falconbeatd.py`) and exits.
 - The daemon holds the server's admin socket open for the playlist and
-  keeps a rolling two-track window: only the current and next tracks are
-  uploaded to ingest and registered on the room, so devices download each
+  keeps a rolling two-track window. By default it uploads the current and
+  next tracks and registers them with the room, so devices download each
   track during the previous song instead of the whole show at once. On a
   repeating playlist the window wraps — while the last song plays, the
   first song is already back in the room as "next".
@@ -23,20 +23,26 @@ the [FalconBeat](https://github.com/GraphicHealer/FalconBeat) stack.
   right offset a schedule-delay late). A self-check after each start
   corrects any large miss once. Video entries upload their extracted
   soundtrack, not the whole video. Pauses and stops send PAUSE.
-- Played or skipped tracks are evicted from the room and deleted from
-  ingest. `nowplaying.json` (heartbeated while playing) drives the listener
+- Played or skipped tracks are evicted from the room. In the default mode
+  they are also deleted from ingest. `nowplaying.json` drives the listener
   page's title/artist and off-air banner; the status page shows the live
   listener count.
 
 ## Configure
 
-Input/Output Setup &rarr; FalconBeat. Enable it, then three fields:
+Input/Output Setup &rarr; FalconBeat. Enable it, then configure:
 
 - **Server (LAN)** — `falconbeat.local` or `host:port`; one published port
   carries everything.
 - **Server Token** — the `FALCONBEAT_TOKEN` from your server.
 - **Sync Offset** — adds delay on the listener side to line up with FPP.
   Raise it if the audio runs ahead of the lights, lower it if it trails.
+- **Pre-upload and retain playlist audio** — off by default. At playlist
+  start, upload the remaining tracks in the background after prioritizing the
+  opening tracks. The server keeps those files between shows and reuses
+  unchanged audio after either side restarts. Listeners still preload only
+  the room's current and upcoming tracks. Updated tracks are stored as new
+  files, so retained versions use space until removed from the server.
 
 An Advanced group appears when you raise FPP's UI level.
 Status &rarr; FalconBeat Status shows the live connection state.

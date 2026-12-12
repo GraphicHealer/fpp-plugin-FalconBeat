@@ -40,6 +40,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import Future
 
 try:
     import fcntl
@@ -65,6 +66,9 @@ STATE_PATH = os.path.join(DATADIR, "status.json")
 SECRETS_PATH = os.path.join(DATADIR, "secrets")
 SETTINGS_PATH = os.path.join(CFGDIR, "plugin." + PLUGIN_NAME)
 AUDIO_DIR = os.path.join(DATADIR, "audio")  # extracted video soundtracks
+RETAINED_MEDIA_URL = re.compile(
+    r"/media/falconbeat-retained-[0-9a-f]{64}\.[a-z0-9]+"
+)
 FPP_STATUS_URL = "http://127.0.0.1/api/fppd/status"
 FPP_SYSINFO_URL = "http://127.0.0.1/api/system/info"
 
@@ -99,6 +103,7 @@ DEFAULTS = {
     # trackTimeSeconds). Positive = devices land further into the song —
     # raise it if the audio trails the lights, lower it if it runs ahead.
     "syncOffsetMs": "0",
+    "retainPlaylistAudio": "0",
 }
 
 _settings_cache = {}
@@ -701,27 +706,47 @@ class FalconBeatSession:
                 "upload/complete -> HTTP %d: %s" % (status, resp[:200])
             )
 
-    def push_file(self, local_path, stored_name):
+    def push_file(self, local_path, stored_name, retained_media=None):
         """PUT file to ingest -> returns public URL devices will fetch.
         Streams from disk (Content-Length set) so upload memory doesn't
         scale with file size."""
         ingest = self.cfg["httpBase"]
-        quoted = urllib.parse.quote(stored_name)
-        f = open(local_path, "rb")
-        try:
+        with open(local_path, "rb") as f:
+            size = os.fstat(f.fileno()).st_size
+            if retained_media is not None:
+                # Immutable names let browsers cache audio and let any daemon
+                # find the same bytes after either server restarts.
+                digest = hashlib.sha256(os.fsencode(retained_media) + b"\0")
+                for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                    digest.update(chunk)
+                ext = os.path.splitext(stored_name)[1].lower()
+                stored_name = f"falconbeat-retained-{digest.hexdigest()}{ext}"
+                url = f"/media/{stored_name}"
+                try:
+                    request = urllib.request.Request(
+                        ingest + url, method="HEAD", headers={"Cache-Control": "no-cache"}
+                    )
+                    with urllib.request.urlopen(request, timeout=10) as response:
+                        if (response.status == 200
+                                and response.headers.get("Content-Length") == str(size)):
+                            LOG.info("reusing retained audio %s", retained_media)
+                            return url
+                except urllib.error.HTTPError as error:
+                    if error.code != 404:
+                        raise
+                    error.close()
+                f.seek(0)
             status, resp = self._http(
                 "PUT",
-                "%s/media/%s" % (ingest, quoted),
+                "%s/media/%s" % (ingest, urllib.parse.quote(stored_name)),
                 body=f,
                 headers={
                     "Authorization": "Bearer %s" % self.cfg["falconbeatToken"],
                     "Content-Type": "application/octet-stream",
-                    "Content-Length": str(os.path.getsize(local_path)),
+                    "Content-Length": str(size),
                 },
                 timeout=120,
             )
-        finally:
-            f.close()
         if status >= 300:
             raise RuntimeError("ingest PUT -> HTTP %d: %s" % (status, resp[:200]))
         stored = stored_name
@@ -980,8 +1005,7 @@ class FalconBeatDaemon:
         self._shutdown = threading.Event()
         self._push_lock = threading.Lock()
         self._reg_lock = threading.Lock()  # serialize register_source checks
-        self._pushing = {}  # media_name -> threading.Event (set when done)
-        self._push_errors = {}  # media_name -> last push failure (for waiters)
+        self._pushing = {}  # upload key -> Future shared by playback and preload
         self._state_lock = threading.Lock()
         self._np_doc = None  # last nowplaying doc pushed to ingest
         self._show_pushed = None  # last show config doc pushed (dedupe)
@@ -1040,9 +1064,8 @@ class FalconBeatDaemon:
             if not session._connected.is_set():
                 session.connect()  # retry if the last attempt failed
             # Server-side restarts forget room->source bindings; re-register
-            # the live window only (current + next). Anything else in
-            # _pushed is stale — re-registering it re-adds evicted tracks to
-            # the room, so evict it instead.
+            # the live window only (current + next). In retain mode, defer
+            # eviction to playback so a registration in progress survives.
             keep = set()
             if self._current_source:
                 keep.add(self._current_source)
@@ -1064,7 +1087,7 @@ class FalconBeatDaemon:
                         self._registered.add(url)
                     except Exception as e:
                         LOG.warning("re-register %s failed: %s", name, e)
-            if stale:
+            if stale and not cfg_bool(self.cfg.get("retainPlaylistAudio")):
                 self._delete_room_sources(stale, reason="stale after reconnect")
             return session
 
@@ -1428,8 +1451,7 @@ class FalconBeatDaemon:
                             self._set_nowplaying(
                                 {"playing": False, "updatedAtMs": epoch_ms()}
                             )
-                        self._delete_room_sources(
-                            list(self._registered), reason="show stopped")
+                        self._clear_stopped_sources()
                         self._disconnect_later()
             except Exception as e:
                 LOG.warning("reconcile error: %s", e)
@@ -1510,65 +1532,50 @@ class FalconBeatDaemon:
             raise RuntimeError(
                 "audio extraction failed for %s: %s" % (path, e))
 
-    def ensure_source(self, media_name):
-        """Make sure media_name is uploaded to ingest AND registered on the
-        room. Returns the public audioSource URL."""
-        url = self._pushed.get(media_name)
-        if url and url in self._registered:
-            return url
-
-        if url is None:
-            # Per-file in-flight marker so the pre-push thread and a media
-            # event can't double-push the same file.
-            with self._push_lock:
-                done = self._pushing.get(media_name)
-                if done is None:
-                    done = threading.Event()
-                    self._pushing[media_name] = done
-                    owner = True
+    def _ensure_uploaded(self, media_name, *, prefetch=False):
+        """Share an upload between the playlist worker and playback."""
+        retained = cfg_bool(self.cfg.get("retainPlaylistAudio"))
+        key = (media_name, retained)
+        with self._push_lock:
+            if not prefetch and (url := self._pushed.get(media_name)):
+                return url
+            pending = self._pushing.get(key)
+            owner = pending is None
+            if owner:
+                pending = self._pushing[key] = Future()
+        if owner:
+            try:
+                path, sub = find_media_file(media_name)
+                if not path:
+                    raise FileNotFoundError(
+                        "media file %r not found under music/ or videos/ "
+                        "(or path refused)" % media_name
+                    )
+                upload = self._video_audio(path) if sub == "videos" else path
+                LOG.info("checking retained audio %s" if retained
+                         else "pushing %s -> ingest", media_name)
+                session = self._connect()
+                if retained:
+                    url = session.push_file(upload, os.path.basename(upload), media_name)
                 else:
-                    owner = False
-            if not owner:
-                if not done.wait(120):
-                    raise TimeoutError(
-                        "push of %s still in flight after 120s" % media_name
-                    )
-                url = self._pushed.get(media_name)
-                if url is None:
-                    raise RuntimeError(
-                        "push of %s failed in another thread: %s"
-                        % (media_name,
-                           self._push_errors.get(media_name, "unknown"))
-                    )
-            else:
-                try:
-                    path, sub = find_media_file(media_name)
-                    if not path:
-                        raise FileNotFoundError(
-                            "media file %r not found under music/ or "
-                            "videos/ (or path refused)" % media_name
-                        )
-                    upload = self._video_audio(path) if sub == "videos" \
-                        else path
-                    LOG.info("pushing %s -> ingest", media_name)
-                    url = self._connect().push_file(
-                        upload, os.path.basename(upload)
-                    )
-                    self._pushed[media_name] = url
-                    self._push_errors.pop(media_name, None)
-                    LOG.info("pushed: %s", url)
-                except Exception as e:
-                    self._push_errors[media_name] = e
-                    raise
-                finally:
-                    done.set()
-                    # Drop the marker: waiters already hold the Event, and a
-                    # failed push must not permanently blacklist the file —
-                    # the next caller retries as owner.
-                    with self._push_lock:
-                        self._pushing.pop(media_name, None)
+                    url = session.push_file(upload, os.path.basename(upload))
+                with self._push_lock:
+                    if not prefetch:
+                        self._pushed[media_name] = url
+                    pending.set_result(url)
+            except Exception as error:
+                pending.set_exception(error)
+            finally:
+                with self._push_lock:
+                    self._pushing.pop(key, None)
+        url = pending.result(timeout=120)
+        if not owner and not prefetch:
+            self._pushed[media_name] = url
+        return url
 
-        url = self._pushed[media_name]
+    def ensure_source(self, media_name):
+        """Upload the media if needed and register it in the listener room."""
+        url = self._ensure_uploaded(media_name)
         if url not in self._registered:
             # NB: take _connect() outside _reg_lock — _connect's re-register
             # loop holds _connect_lock then wants _reg_lock; calling it here
@@ -1602,10 +1609,16 @@ class FalconBeatDaemon:
             v = (data or {}).get(tag)
             if v:
                 doc[tag] = v
-        self._set_nowplaying(doc)
+        retained = cfg_bool(self.cfg.get("retainPlaylistAudio"))
+        if not retained:
+            self._set_nowplaying(doc)
 
         session = self._connect()
         url = self.ensure_source(media_name)
+        if retained or RETAINED_MEDIA_URL.fullmatch(url):
+            doc["filename"] = url
+            doc.setdefault("title", os.path.splitext(media_name)[0])
+            self._set_nowplaying(doc)
         pos, _playing = fpp_position_seconds()
         t_sample = time.time()
         t_ev = event_ts or t_sample
@@ -1952,12 +1965,19 @@ class FalconBeatDaemon:
             # Empty the queue — devices get SET_AUDIO_SOURCES=[] and have
             # nothing left to resume. Closest thing the protocol has to a
             # kick; with an empty queue the room is inert until next show.
-            self._delete_room_sources(list(self._registered),
-                                      reason="show stopped")
+            self._clear_stopped_sources()
             self._disconnect_later()
         else:
             LOG.info("playlist %s (unhandled)", action or "unknown")
         return True
+
+    def _clear_stopped_sources(self):
+        # A disconnected room can have known uploads but no registrations.
+        # Drop retained bindings so the next show checks disk and source bytes.
+        retained = {url for url in self._pushed.copy().values()
+                    if RETAINED_MEDIA_URL.fullmatch(url)}
+        self._delete_room_sources(self._registered.copy() | retained,
+                                  reason="show stopped")
 
     def _delete_room_sources(self, urls, reason=""):
         """DELETE_AUDIO_SOURCES — drops queue entries and broadcasts
@@ -1991,12 +2011,12 @@ class FalconBeatDaemon:
             for n in names:
                 self._pushed.pop(n, None)
             self._registered.difference_update(urls)
-        if names:
-            # The stored filename comes from the URL, not the media name —
-            # a video entry uploads as its extracted-audio file.
-            self._delete_media_files(
-                [urllib.parse.unquote(u.rsplit("/", 1)[-1]) for u in urls]
-            )
+        # Retained URLs identify files managed by the playlist cache, even
+        # after the option is switched off. Evict their room entries only.
+        files = [urllib.parse.unquote(url.rsplit("/", 1)[-1]) for url in urls
+                 if not RETAINED_MEDIA_URL.fullmatch(url)]
+        if names and files:
+            self._delete_media_files(files)
 
     def _delete_media_files(self, names):
         """DELETE evicted files via ingest. Failures go to
@@ -2041,21 +2061,35 @@ class FalconBeatDaemon:
             self._set_queue(entries)
             self._queue_fetch_fail.pop(name, None)
             LOG.info("playlist queue: %d entries (%s)", len(names), name)
+            if cfg_bool(self.cfg.get("retainPlaylistAudio")):
+                threading.Thread(target=self._push_start_window, daemon=True).start()
         else:
             self._queue_fetch_fail[name] = time.monotonic()
 
     def _push_start_window(self):
-        """Playlist start: entries 0 and 1 both belong in the room — the
-        lookahead then keeps {current, next} topped up from there."""
-        for i in range(2):
-            if i >= len(self._queue):
-                break
-            if not self._playlist_active or self._shutdown.is_set():
+        """Prioritize the first two tracks, then optionally preload the rest."""
+        queue = self._queue
+        initial = list(dict.fromkeys(queue[:2]))
+        for name in initial:
+            if (queue is not self._queue or not self._playlist_active
+                    or self._shutdown.is_set()):
                 return
             try:
-                self.ensure_source(self._queue[i])
+                self.ensure_source(name)
             except Exception as e:
-                LOG.warning("start push %s failed: %s", self._queue[i], e)
+                LOG.warning("start push %s failed: %s", name, e)
+
+        for name in dict.fromkeys(queue[2:]):
+            if (queue is not self._queue or not self._playlist_active
+                    or self._shutdown.is_set()
+                    or not cfg_bool(self.cfg.get("retainPlaylistAudio"))):
+                return
+            if name in initial:
+                continue
+            try:
+                self._ensure_uploaded(name, prefetch=True)
+            except Exception as e:
+                LOG.warning("playlist preload %s failed: %s", name, e)
 
     def _set_queue(self, entries):
         """Store the full playlist entry sequence and derive the media-only

@@ -7,7 +7,8 @@
                 "enabled",
                 "serverAddr",
                 "falconbeatToken",
-                "syncOffsetMs"
+                "syncOffsetMs",
+                "retainPlaylistAudio"
             ]
         },
         "FalconBeatShow": {
@@ -154,6 +155,18 @@
             "step": 10,
             "default": "0",
             "suffix": "ms"
+        },
+        "retainPlaylistAudio": {
+            "name": "retainPlaylistAudio",
+            "description": "Pre-upload and retain playlist audio",
+            "tip": "Upload the playlist audio in the background when playback starts and keep it on the FalconBeat server for future shows. Changed files use additional server storage.",
+            "restart": 0,
+            "reboot": 0,
+            "level": 0,
+            "type": "checkbox",
+            "checkedValue": "1",
+            "uncheckedValue": "0",
+            "default": "0"
         },
         "nudgeMs": {
             "name": "nudgeMs",
