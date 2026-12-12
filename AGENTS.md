@@ -199,6 +199,15 @@ writes — never a query string (proxy access logs would capture it).
   across FPP's logrotate (rename+create, not copytruncate); postStart and
   the respawn path send stdout/stderr to /dev/null so no held fd writes
   into the rotated .1.
+- `fpp_uninstall.sh` must respect `FPP_PLUGIN_REINSTALL=1`: FPP runs
+  uninstall+install on plugin reinstalls AND fpp core upgrades, and sets
+  the flag for the uninstall half. Deleting `config/plugin.*` or
+  `plugindata/` unconditionally wipes every user's settings + stored
+  credential on each FPP update. The daemon stop is unconditional (a
+  stale daemon must not outlive the old code either way); deletion of
+  settings/secrets only happens when the flag is unset — the reinstall
+  branch removes just runtime state (sock/port/pid/lock/spawn/status.json)
+  and keeps `secrets` + the `audio/` extraction cache.
 - fppd status reconcile: the callbacks only fire on NEW transitions — a
   playlist already playing when the daemon comes up converges via the
   fppd-status poll (handlers dedupe on _current_media).
