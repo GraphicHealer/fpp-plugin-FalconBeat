@@ -93,12 +93,11 @@ writes — never a query string (proxy access logs would capture it).
   `_extra_gap` (learned boundary→audio-start delay, converged by the
   verify pass, seeded 0.45s) + SCHEDULE_GAP_S, with pos0 placed at
   entry-end + `_extra_gap` + syncOffset — the real audio start plus the
-  user's deliberate listener-side delay, not the silent boundary. Pre-scheduling only arms when the very next playlist ENTRY
-  is that media item — `_entries`/`_entry_of_media` keep pause,
-  sequence-only and event slots alongside the media-only `_queue`, so a
-  track after a gap is never armed early (its own callback plays it;
-  the gap entry's callback PAUSEs listeners + cancels any armed
-  schedule). When the media event then arrives, the armed instant STANDS
+  user's deliberate listener-side delay, not the silent boundary. The
+  prescheduler checks `/api/fppd/playlist/config` for the immediate next
+  entry in FPP's live order. The media callback handles gaps, section
+  boundaries and any transition the live order cannot confirm.
+  When the media event then arrives, the armed instant STANDS
   (PreparePlay can fire well ahead of the real transition; anchoring to
   it cut the outgoing tail and made the verify pass rewind the head
   audibly). Fallback when no pre-schedule exists: the callback-anchored
@@ -121,23 +120,27 @@ writes — never a query string (proxy access logs would capture it).
   `publicUrl` is path-only (`/media/<name>`): the listener resolves it
   against the page origin, so devices always fetch through the ingress
   they arrived on and no public-base setting exists.
-- Rolling lookahead, not bulk pre-push: the room only ever holds
+- Rolling lookahead: listeners preload a room window of
   {current, next}. Playlist `start` stores the ordered queue (callback
   payload sections if present, else `GET /api/playlist/<name>` using the
-  callback's `name`, then `current_playlist` in `/api/fppd/status`) —
-  kept twice: `_entries` holds every entry's `(type, media_name)` so
-  non-audio entries stay visible, `_queue` is the media-only view used
-  for lookahead/eviction. It pushes entries 0+1 at start; each PLAY then
+  callback's `name`, then `current_playlist` in `/api/fppd/status`).
+  `_queue` is the media-only view used for lookahead/eviction.
+  It pushes entries 0+1 at start; each PLAY then
   advances the cursor and pushes `queue[idx+1]` in the background so
   devices download during the current track. Every PLAY also evicts registered sources outside
   {current, next} — played tracks, parked (paused) sources, AND tracks
-  skipped mid-list all leave the room + get DELETE'd from ingest.
+  skipped mid-list leave the room. Ingest deletes ordinary uploads.
+  With `retainPlaylistAudio` enabled, the startup worker also uploads
+  the rest of the playlist to ingest without registering those files.
+  Retained audio stays on disk when its room binding is removed.
   Eviction pops `_pushed`/`_registered` atomically under `_reg_lock`
   AFTER the DELETE frame sends — an evicted source must never again be
-  eligible for `_connect()`'s re-register recovery (which re-registers
-  ONLY the {current, next} keep-set and evicts any other `_pushed`
-  entry). A failed ingest file-DELETE goes to `_pending_file_dels` and
-  retries on the next eviction.
+  eligible for `_connect()`'s re-register recovery. Recovery restores
+  {current, next} and leaves pending uploads available for registration.
+  Stop cleanup also clears bindings for uploads that never registered
+  and deletes their files if they are ordinary uploads.
+  A failed ingest file-DELETE goes to `_pending_file_dels` and retries
+  on the next eviction.
   `query_next` fires when the current entry finishes (its `Item` is the
   finished index): it lazy-fetches the queue if start missed us, then
   pushes `queue[cursor+1]` — the true next entry.
